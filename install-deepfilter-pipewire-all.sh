@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ============================================================
 # DeepFilterNet + PipeWire full installer for LeLamp / Pi 5
-# Dynamic ReSpeaker detection + robust wpctl ID parsing
+# Dynamic ReSpeaker detection + robust PipeWire restart retries
 # ============================================================
 
 PLUGIN_URL="https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/libdeep_filter_ladspa-0.5.6-aarch64-unknown-linux-gnu.so"
@@ -115,7 +115,7 @@ echo "Waiting for PipeWire audio devices..."
 
 RESPEAKER_INPUT_PORT=""
 
-for i in {1..60}; do
+for i in {1..90}; do
   RESPEAKER_INPUT_PORT="$(
     pw-link -io 2>/dev/null \
       | grep -E 'alsa_input\.usb-Seeed_Studio_reSpeaker_XVF3800_4-Mic_Array_.*analog-stereo:capture_FL' \
@@ -126,7 +126,7 @@ for i in {1..60}; do
     break
   fi
 
-  if [ "$i" -eq 60 ]; then
+  if [ "$i" -eq 90 ]; then
     echo "ERROR: Required PipeWire ports not found."
     echo ""
     echo "Available ports:"
@@ -144,7 +144,6 @@ echo "  ${RESPEAKER_INPUT_PORT}"
 echo ""
 echo "Connecting ReSpeaker microphone to DeepFilterNet..."
 
-# Remove any previous wrong/stale links into deepfilter_input.
 EXISTING_LINKS="$(
   pw-link -l 2>/dev/null \
     | awk '
@@ -233,29 +232,87 @@ Wants=pipewire.service wireplumber.service pipewire-pulse.service
 Type=oneshot
 ExecStart=${CONNECT_SCRIPT}
 RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=default.target
 EOF
 
-echo ""
-echo "Restarting PipeWire..."
-systemctl --user restart pipewire pipewire-pulse wireplumber || {
-  echo "Full PipeWire restart failed. Trying partial restart..."
-  systemctl --user restart pipewire wireplumber
+restart_pipewire_with_retry() {
+  echo ""
+  echo "Restarting PipeWire with retry..."
+
+  systemctl --user daemon-reload || true
+
+  for attempt in 1 2 3 4 5; do
+    echo ""
+    echo "PipeWire restart attempt ${attempt}/5..."
+
+    systemctl --user restart pipewire pipewire-pulse wireplumber 2>/dev/null || true
+
+    sleep 3
+
+    if wpctl status >/dev/null 2>&1; then
+      echo "PipeWire is responding."
+      return 0
+    fi
+
+    echo "PipeWire not ready yet. Resetting failed units and trying again..."
+    systemctl --user reset-failed pipewire pipewire-pulse wireplumber 2>/dev/null || true
+    sleep 2
+  done
+
+  echo ""
+  echo "WARNING: PipeWire did not become ready after retries."
+  echo "Recent PipeWire status:"
+  systemctl --user status pipewire --no-pager || true
+  echo ""
+  echo "Recent PipeWire logs:"
+  journalctl --user -u pipewire -n 80 --no-pager || true
+
+  return 1
 }
 
-sleep 3
+wait_for_deepfilter_port() {
+  echo ""
+  echo "Waiting for DeepFilterNet PipeWire ports..."
+
+  for i in {1..60}; do
+    if pw-link -io 2>/dev/null | grep -q "deepfilter_input:playback_MONO"; then
+      echo "DeepFilterNet ports are available."
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "WARNING: DeepFilterNet port did not appear."
+  pw-link -io || true
+  return 1
+}
+
+restart_pipewire_with_retry || true
+wait_for_deepfilter_port || true
 
 echo ""
 echo "Running connect script now..."
-"${CONNECT_SCRIPT}"
+"${CONNECT_SCRIPT}" || {
+  echo ""
+  echo "Connect script failed once. Retrying after 5 seconds..."
+  sleep 5
+  "${CONNECT_SCRIPT}"
+}
 
 echo ""
 echo "Enabling systemd user service..."
 systemctl --user daemon-reload
 systemctl --user enable connect-deepfilter.service
-systemctl --user restart connect-deepfilter.service
+systemctl --user restart connect-deepfilter.service || {
+  echo ""
+  echo "Service start failed once. Retrying after 5 seconds..."
+  sleep 5
+  systemctl --user restart connect-deepfilter.service
+}
 
 echo ""
 echo "Enabling linger so the user service can start after boot..."
